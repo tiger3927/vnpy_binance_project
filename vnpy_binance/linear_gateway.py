@@ -73,6 +73,13 @@ ORDERTYPE_VT2BINANCE: dict[OrderType, tuple[str, str]] = {
     OrderType.FOK: ("LIMIT", "FOK"),
 }
 ORDERTYPE_BINANCE2VT: dict[tuple[str, str], OrderType] = {v: k for k, v in ORDERTYPE_VT2BINANCE.items()}
+# Reverse mapping for server-side stop orders: UI/CTA send OrderType.STOP as
+# STOP_MARKET/GTC (see TradeApi.send_order). Without these keys the exchange
+# push-backs are dropped in UserApi.on_order / RestApi.on_query_order and the
+# orders stay stuck in SUBMITTING as orphans.
+ORDERTYPE_BINANCE2VT.update({
+    ("STOP_MARKET", "GTC"): OrderType.STOP,
+})
 
 # Direction map
 DIRECTION_VT2BINANCE: dict[Direction, str] = {
@@ -159,6 +166,14 @@ class BinanceLinearGateway(BaseGateway):
         self.name_contract_map: dict[str, ContractData] = {}
         self.symbol_leverage_map: dict[str, int] = {}
 
+        # Exchange-side trading rules that vnpy ContractData cannot express.
+        # Keyed by exchange symbol name (e.g. "TSLAUSDT"), same convention as
+        # symbol_leverage_map. Used for pre-trade checks only - vnpy field
+        # semantics (min_volume/max_volume) are kept untouched.
+        self.symbol_market_max_volume: dict[str, float] = {}
+        self.symbol_min_notional: dict[str, float] = {}
+        self.symbol_underlying_type: dict[str, str] = {}
+
     def connect(self, setting: dict) -> None:
         """
         Start server connections.
@@ -235,17 +250,21 @@ class BinanceLinearGateway(BaseGateway):
         """
         Query account balance.
 
-        Not required since Binance provides websocket updates for account balances.
+        Binance also pushes balance updates via the user data stream,
+        but the REST query is wired through so that explicit queries
+        behave as the BaseGateway interface expects.
         """
-        pass
+        self.rest_api.query_account()
 
     def query_position(self) -> None:
         """
         Query current positions.
 
-        Not required since Binance provides websocket updates for positions.
+        Binance also pushes position updates via the user data stream,
+        but the REST query is wired through so that explicit queries
+        behave as the BaseGateway interface expects.
         """
-        pass
+        self.rest_api.query_position()
 
     def query_history(self, req: HistoryRequest) -> list[BarData]:
         """
@@ -351,7 +370,11 @@ class BinanceLinearGateway(BaseGateway):
 
         Parameters:
             symbol: Exchange symbol name (e.g. "BTCUSDT")
-            leverage: Leverage value (1-125)
+            leverage: Leverage value. The per-symbol maximum is defined by
+                    the exchange leverageBracket tiers and differs per asset
+                    class (measured: BTCUSDT up to 150x, TSLAUSDT up to 25x,
+                    XAUUSDT up to 100x) - values above the bracket are
+                    rejected by the exchange.
         """
         self.rest_api.set_leverage(symbol, leverage)
 
@@ -366,6 +389,25 @@ class BinanceLinearGateway(BaseGateway):
             Current leverage value if available, None otherwise
         """
         return self.symbol_leverage_map.get(symbol, None)
+
+    def get_underlying_type(self, symbol: str) -> str | None:
+        """
+        Get the asset class of a contract (gateway-specific helper).
+
+        Returns the raw exchange-side underlyingType: COIN for crypto,
+        EQUITY / HK_EQUITY / KR_EQUITY / CN_EQUITY / COMMODITY / FX /
+        PREMARKET / INDEX for TradFi-side contracts. Note the known
+        classification inconsistency (e.g. PREDICTUSDT is PREMARKET but
+        carries contractType PERPETUAL), so filtering by this value and
+        by contractType are not strictly equivalent.
+
+        Parameters:
+            symbol: Exchange symbol name (e.g. "TSLAUSDT")
+
+        Returns:
+            underlyingType string if known, None otherwise
+        """
+        return self.symbol_underlying_type.get(symbol, None)
 
 
 class RestApi(RestClient):
@@ -623,7 +665,8 @@ class RestApi(RestClient):
 
         Parameters:
             symbol: Exchange symbol name (e.g. "BTCUSDT")
-            leverage: Leverage value (1-125)
+            leverage: Leverage value, must stay within the symbol's
+                    leverageBracket tiers (see BinanceLinearGateway.set_leverage)
         """
         path: str = "/fapi/v1/leverage"
 
@@ -805,7 +848,9 @@ class RestApi(RestClient):
             if not order_type:
                 continue
 
-            contract: ContractData | None = self.gateway.get_contract_by_symbol(d["symbol"])
+            # REST openOrders returns the exchange-side symbol (e.g.
+            # "TSLAUSDT"), so it must be looked up via name_contract_map.
+            contract: ContractData | None = self.gateway.get_contract_by_name(d["symbol"])
             if not contract:
                 continue
 
@@ -843,6 +888,8 @@ class RestApi(RestClient):
             pricetick: float = 1
             min_volume: float = 1
             max_volume: float = 1
+            market_max_volume: float | None = None
+            min_notional: float | None = None
 
             for f in d["filters"]:
                 if f["filterType"] == "PRICE_FILTER":
@@ -850,6 +897,10 @@ class RestApi(RestClient):
                 elif f["filterType"] == "LOT_SIZE":
                     min_volume = float(f["minQty"])
                     max_volume = float(f["maxQty"])
+                elif f["filterType"] == "MARKET_LOT_SIZE":
+                    market_max_volume = float(f["maxQty"])
+                elif f["filterType"] == "MIN_NOTIONAL":
+                    min_notional = float(f["notional"])
 
             product: Product | None = PRODUCT_BINANCE2VT.get(d["contractType"], None)
             if not product:
@@ -880,6 +931,22 @@ class RestApi(RestClient):
                 stop_supported=False
             )
             self.gateway.on_contract(contract)
+
+            # Exchange-side rules that vnpy ContractData cannot express.
+            # Kept in gateway-internal dicts so that min_volume/max_volume
+            # semantics (LOT_SIZE based, used as round_to step by vnpy)
+            # remain untouched for both crypto and TradFi contracts.
+            if market_max_volume is not None:
+                self.gateway.symbol_market_max_volume[d["symbol"]] = market_max_volume
+            if min_notional is not None:
+                self.gateway.symbol_min_notional[d["symbol"]] = min_notional
+
+            # Asset class for TradFi awareness (EQUITY / HK_EQUITY /
+            # COMMODITY / FX / PREMARKET / COIN ...), queryable via
+            # gateway.get_underlying_type().
+            underlying_type: str | None = d.get("underlyingType", None)
+            if underlying_type:
+                self.gateway.symbol_underlying_type[d["symbol"]] = underlying_type
 
         # 调试：输出 TRADIFI 合约数量
         tradfi_count = sum(1 for d in data["symbols"] if d.get("contractType") == "TRADIFI_PERPETUAL")
@@ -1152,28 +1219,44 @@ class UserApi(WebsocketClient):
                 self.gateway.on_account(account)
 
         for pos_data in packet["a"]["P"]:
-            if pos_data["ps"] == "BOTH":
-                volume = pos_data["pa"]
-                if "." in volume:
-                    volume = float(volume)
-                else:
-                    volume = int(volume)
-
-                name: str = pos_data["s"]
-                contract: ContractData | None = self.gateway.get_contract_by_name(name)
-                if not contract:
-                    continue
-
-                position: PositionData = PositionData(
-                    symbol=contract.symbol,
-                    exchange=Exchange.GLOBAL,
-                    direction=Direction.NET,
-                    volume=volume,
-                    price=float(pos_data["ep"]),
-                    pnl=float(pos_data["up"]),
-                    gateway_name=self.gateway_name,
+            # Gateway declares one-way mode (ps == BOTH). Accept LONG/SHORT as
+            # well so that positions are never silently dropped when the
+            # account happens to be in dual-side mode; unexpected values are
+            # logged instead of discarded without a trace.
+            position_side: str = pos_data["ps"]
+            if position_side == "BOTH":
+                direction: Direction = Direction.NET
+            elif position_side == "LONG":
+                direction = Direction.LONG
+            elif position_side == "SHORT":
+                direction = Direction.SHORT
+            else:
+                self.gateway.write_log(
+                    f"Unknown position side {position_side} for {pos_data['s']}, position update skipped"
                 )
-                self.gateway.on_position(position)
+                continue
+
+            volume = pos_data["pa"]
+            if "." in volume:
+                volume = float(volume)
+            else:
+                volume = int(volume)
+
+            name: str = pos_data["s"]
+            contract: ContractData | None = self.gateway.get_contract_by_name(name)
+            if not contract:
+                continue
+
+            position: PositionData = PositionData(
+                symbol=contract.symbol,
+                exchange=Exchange.GLOBAL,
+                direction=direction,
+                volume=volume,
+                price=float(pos_data["ep"]),
+                pnl=float(pos_data["up"]),
+                gateway_name=self.gateway_name,
+            )
+            self.gateway.on_position(position)
 
     def on_order(self, packet: dict) -> None:
         """
@@ -1411,7 +1494,7 @@ class MarketDataApi(WebsocketClient):
 
             dt: datetime = generate_datetime(float(kline_data["t"]))
             tick.extra["bar"] = BarData(
-                symbol=name.upper(),
+                symbol=contract.symbol,
                 exchange=Exchange.GLOBAL,
                 datetime=dt.replace(second=0, microsecond=0),
                 interval=Interval.MINUTE,
@@ -1646,6 +1729,50 @@ class TradeApi(WebsocketClient):
         ).hexdigest()
         params["signature"] = signature
 
+    def pre_trade_check(self, contract: ContractData, req: OrderRequest) -> str:
+        """
+        Check order against exchange-side filters that vnpy ContractData
+        cannot express (MARKET_LOT_SIZE upper bound, MIN_NOTIONAL lower bound).
+
+        Returns an explanation string when the order must be rejected
+        locally, or an empty string to let it pass. Missing rule entries
+        never reject - the exchange remains the final authority.
+        """
+        name: str = contract.name
+
+        # Market-type orders (MARKET / STOP -> STOP_MARKET) are bounded by
+        # MARKET_LOT_SIZE.maxQty, which is commonly far below LOT_SIZE.maxQty
+        # (TSLAUSDT: 2,000 vs 20,000; BTCUSDT: 120 vs 1,000).
+        market_max: float | None = self.gateway.symbol_market_max_volume.get(name, None)
+        if (
+            market_max is not None
+            and req.type in {OrderType.MARKET, OrderType.STOP}
+            and req.volume > market_max
+        ):
+            return (
+                f"{req.symbol}: order volume {req.volume} exceeds "
+                f"MARKET_LOT_SIZE max {market_max} for market-type orders"
+            )
+
+        # MIN_NOTIONAL lower bound. vnpy's min_volume is the LOT_SIZE step and
+        # stays untouched; the notional floor is checked here instead.
+        min_notional: float | None = self.gateway.symbol_min_notional.get(name, None)
+        if min_notional is not None:
+            price: float = req.price
+            if req.type in {OrderType.MARKET, OrderType.STOP}:
+                tick: TickData | None = self.gateway.ticks.get(req.symbol)
+                price = tick.last_price if tick else 0.0
+
+            if price:
+                notional: float = price * req.volume
+                if notional < min_notional:
+                    return (
+                        f"{req.symbol}: order notional {notional:.2f} is below "
+                        f"MIN_NOTIONAL {min_notional} (price estimate {price})"
+                    )
+
+        return ""
+
     def send_order(self, req: OrderRequest) -> str:
         """
         Send new order to Binance.
@@ -1657,25 +1784,53 @@ class TradeApi(WebsocketClient):
             req: Order request object containing order details
 
         Returns:
-            vt_orderid: The VeighNa order ID (gateway_name.orderid) if successful,
-                       empty string otherwise
+            vt_orderid: The VeighNa order ID (gateway_name.orderid). On local
+                       rejection (unknown symbol or pre-trade rule violation)
+                       a REJECTED OrderData is pushed via on_order and its
+                       vt_orderid is still returned, per BaseGateway contract.
         """
         # Get contract
         contract: ContractData | None = self.gateway.get_contract_by_symbol(req.symbol)
         if not contract:
             self.gateway.write_log(f"Failed to send order, symbol not found: {req.symbol}")
-            return ""
+
+            # Per BaseGateway.send_order contract: when the request cannot be
+            # sent, push a REJECTED OrderData and still return vt_orderid,
+            # so strategy-side state machines stay closed-loop.
+            self.order_count += 1
+            rejectid: str = self.order_prefix + str(self.order_count)
+            rejected: OrderData = req.create_order_data(rejectid, self.gateway_name)
+            rejected.status = Status.REJECTED
+            self.gateway.on_order(copy(rejected))
+            return rejected.vt_orderid
+
+        # Pre-trade rule checks against exchange filters that vnpy ContractData
+        # cannot express (MARKET_LOT_SIZE max / MIN_NOTIONAL floor).
+        # Pure in-memory dict lookups: thread-safe and non-blocking.
+        reject_msg: str = self.pre_trade_check(contract, req)
+        if reject_msg:
+            self.gateway.write_log(f"Failed to send order, rejected locally: {reject_msg}")
+
+            self.order_count += 1
+            rejectid = self.order_prefix + str(self.order_count)
+            rejected = req.create_order_data(rejectid, self.gateway_name)
+            rejected.status = Status.REJECTED
+            self.gateway.on_order(copy(rejected))
+            return rejected.vt_orderid
 
         # Generate new order id
         self.order_count += 1
         orderid: str = self.order_prefix + str(self.order_count)
 
-        # Push a submitting order event
+        # Push a submitting order event.
+        # The order object kept in reqid_order_map stays as gateway-internal
+        # state; every object passed to on_order must be a copy, per the
+        # BaseGateway immutability contract (gateway.py:63-66).
         order: OrderData = req.create_order_data(
             orderid,
             self.gateway_name
         )
-        self.gateway.on_order(order)
+        self.gateway.on_order(copy(order))
 
         # Create order parameters
         params: dict = {
@@ -1802,8 +1957,10 @@ class TradeApi(WebsocketClient):
         reqid: int = packet.get("id", 0)
         order: OrderData | None = self.reqid_order_map.get(reqid, None)
         if order:
+            # Keep the map entry as internal state, push a fresh copy so that
+            # previously dispatched OrderData objects are never mutated.
             order.status = Status.REJECTED
-            self.gateway.on_order(order)
+            self.gateway.on_order(copy(order))
 
     def on_cancel_order(self, packet: dict) -> None:
         """
