@@ -85,11 +85,20 @@ DIRECTION_BINANCE2VT: dict[str, Direction] = {v: k for k, v in DIRECTION_VT2BINA
 PRODUCT_BINANCE2VT: dict[str, Product] = {
     "PERPETUAL": Product.SWAP,
     "PERPETUAL_DELIVERING": Product.SWAP,
+    "TRADIFI_PERPETUAL": Product.SWAP,
     "CURRENT_MONTH": Product.FUTURES,
     "NEXT_MONTH": Product.FUTURES,
     "CURRENT_QUARTER": Product.FUTURES,
     "NEXT_QUARTER": Product.FUTURES,
 }
+
+# Contract types that are perpetual (永续), used for symbol suffix logic
+# Separated from product mapping so future product changes don't break naming
+PERPETUAL_CONTRACT_TYPES: frozenset[str] = frozenset({
+    "PERPETUAL",
+    "PERPETUAL_DELIVERING",
+    "TRADIFI_PERPETUAL",
+})
 
 # Kline interval map
 INTERVAL_VT2BINANCE: dict[Interval, str] = {
@@ -843,7 +852,13 @@ class RestApi(RestClient):
                     max_volume = float(f["maxQty"])
 
             product: Product | None = PRODUCT_BINANCE2VT.get(d["contractType"], None)
-            if product == Product.SWAP:
+            if not product:
+                continue
+
+            # Use contractType (not product) for symbol suffix decision,
+            # so that future product mapping changes (e.g. EQUITY) keep correct naming
+            contract_type: str = d["contractType"]
+            if contract_type in PERPETUAL_CONTRACT_TYPES:
                 symbol: str = d["symbol"] + "_SWAP_BINANCE"
             elif product == Product.FUTURES:
                 symbol = d["symbol"] + "_BINANCE"
@@ -866,7 +881,9 @@ class RestApi(RestClient):
             )
             self.gateway.on_contract(contract)
 
-        self.gateway.write_log("Contract data received")
+        # 调试：输出 TRADIFI 合约数量
+        tradfi_count = sum(1 for d in data["symbols"] if d.get("contractType") == "TRADIFI_PERPETUAL")
+        self.gateway.write_log(f"Contract data received (total {len(data['symbols'])}, TRADIFI: {tradfi_count})")
 
         # Query private data after time offset is calculated
         if self.key and self.secret:
