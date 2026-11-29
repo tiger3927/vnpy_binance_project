@@ -617,3 +617,142 @@ C1 违反 `connect` 义务；C2 违反数据不可变契约；C3 违反 `send_or
 （GUI 当前由后台任务 `w726y3` 运行中，改动版。）
 
 ---
+
+## 13. 实施记录 · 方案A：markPrice 驱动持仓浮动盈亏（2026-11-29 17:20）
+
+### 13.1 根因（实测，非推测）
+
+`tests/_user_stream_probe.py` 持 listenKey 监听 user stream **90 秒 → 收到 0 条事件**，同期 `TSLAUSDT@markPrice` 持续波动。结论：币安只在**已实现事件**（成交、资金费结算、保证金/杠杆变更）推 `ACCOUNT_UPDATE`，**从不因 markPrice 漂移推持仓事件**。所以 GUI 持仓「盈亏」列会冻结在上次持仓事件时刻（实测显示 `0.00051371`，反推 markPrice 398.2757 = 00:32 开仓时刻；而当时真实 markPrice 398.65 → 真实 uPnL 应为 `0.008`）。这是「币安不推 + 网关不本地重算」的设计缺口。
+
+（附带排除的错误假设：`walletBalance` 按会计定义只随已实现事件变化，本来就不该随价格变；随价变的是权益/可用保证金，而 vnpy `AccountData` 没有「权益」字段。本轮**不动**账户余额。）
+
+### 13.2 已实施（`vnpy_binance/linear_gateway.py`，+118/-2 行）
+
+| 落点（改后位置） | 内容 |
+|---|---|
+| `PNL_PRECISION = 8`（`:46-50`） | 浮动盈亏保留的小数位（见 §13.5） |
+| `__init__`（`:186-194`） | 新增网关内部缓存 `position_cache: dict[tuple[str, Direction], PositionData]`（key = 交易所 symbol 名 + vnpy 方向）+ `position_mark_map`（去抖） |
+| `update_position_cache`（`:431-454`） | 记录交易所上报的最新持仓快照（entry/volume/direction/pnl）；`volume == 0` 清条目并清去抖状态；新快照到达时清去抖，强制下一个 markPrice 重算 |
+| `clear_position_cache`（`:456-466`） | 清空全部缓存，供 REST 全量快照前调用 |
+| `refresh_position_pnl`（`:468-511`） | 遍历该 symbol 的所有方向条目：`pnl = round((mark_price - entry_price) * 符号化 volume, PNL_PRECISION)`，与币安 `unRealizedProfit` 定义一致；NET 保留 `positionAmt` 原符号，LONG/SHORT 按 `direction` 归一化符号（防 hedge 模式上报约定翻符号）；纯内存算术，WS 回调内非阻塞 |
+| `RestApi.on_query_position`（`:914` 清缓存 + `:928` 限精度 + `:933` 进缓存） | 先清再填：`positionRisk` 是账户全量视图，快照里没有的条目（已平、或账户模式切换后消失）不能留在缓存里被持续重推 |
+| `UserApi.on_account`（`:1364` 限精度 + `:1368` 进缓存） | 快照进缓存（真实 `up` 覆盖本地重算值，权威值优先） |
+| `MarketDataApi.on_packet` markPrice 分支（`:1599`） | 取 `data["p"]`（标记价，与之前只读 `r`/`T` 同一 payload）→ 调 `refresh_position_pnl` |
+
+**为何 key 里带 Direction**：初版按 `name` 单键，审计时发现 dual-side（对冲）模式下同一合约的 LONG/SHORT 两条持仓会互相覆盖（后到的腿把前一条踢掉，导致一条腿盈亏冻结）。改为复合键后两条腿独立缓存、一次 markPrice 各推一条（测试第 8 组覆盖）。
+
+**为何 REST 快照要清空**：`positionRisk` 是全量视图，若只增量更新，账户从 dual-side 切回 one-way（或持仓被外部平掉）后旧条目会成为幽灵持仓，被 markPrice 反复重推回 OMS。测试第 9 组覆盖。
+
+**契约合规**：重推的对象是 `dataclasses.replace(cached, pnl=pnl)` 产生的**新实例**，绝不推缓存对象本身——`OmsEngine.positions` 持事件对象的引用（`vnpy/trader/engine.py:408`），若复用会被后续 mutation 污染，违反 `BaseGateway` 「推给 `on_xxx` 的对象不可再修改」。相同 markPrice 不重复推（避免冗余事件）。
+
+**红线全部遵守**：`Product.SWAP`、`Exchange.GLOBAL`、`_SWAP_BINANCE`、`min_volume`/`max_volume`、`AccountData` 口径、vnpy 框架文件——本轮一行未动。
+
+### 13.3 验证
+
+`py_compile` 通过；ReadLints（severity=error）无诊断。
+
+`tests/_test_pretrade.py` 扩到 **45/45 通过**（原 22 项 + 新增 23 项，全程离线注入 `tests/_exchangeInfo.json` 快照，不联网不下单）。新增断言覆盖：
+
+- REST `positionRisk` 快照进缓存（entry 398.25）
+- `(398.65 - 398.25) * 0.02 == 0.008` 精确命中，且缓存内原始 pnl 未被改（`0.00051371` 仍在）
+- 重推对象 `is not` 缓存对象；`volume/direction/price` 保持
+- 相同 markPrice 二次推送**不**产生冗余 PositionData
+- dual-side 上报格式（`volume > 0` + `direction = SHORT`）跌价得正盈亏：`(3990-4000)*(-0.5) == +5`
+- 平仓（`volume = 0`）清缓存；此后 markPrice 不再推持仓
+- `ACCOUNT_UPDATE` 后按新快照（0.03 @ 398.10）重算得 `(399-398.10)*0.03 == 0.027`
+- **币币侧不受损**：BTC `-0.002 @ 59000`，`(58000-59000)*(-0.002) == +2`
+- **对冲模式**：NVDA 同时 LONG `0.05 @ 180` 与 SHORT `0.02 @ 182`，markPrice 185 一次推两条，LONG 腿 `+0.25`、SHORT 腿 `-0.06`
+- **快照重置**：AMDUSDT 在缓存中 → 喂一条不含 AMD 的 `positionRisk` → AMD 条目消失且后续 markPrice 不再推
+
+测试本身修了两个缺陷：① 事件计数竞态（`on_query_position`/`on_account` 自身也推 POSITION，采样必须在排空后，改为 `flush()`）；② `EventEngine` 线程非 daemon（`vnpy/event/engine.py:51-52` 无 `daemon=True`），断言失败或异常后进程挂死 5 分钟不退出——`check` 失败路径补 `stop()`，`__main__` 加 `try/finally` 兜底。
+
+**真实环境（本轮已跑起来）**：GUI 用 `E:/veighna_studio_43/python.exe script/run.py` 启动（必须在项目根启动，vnpy 按 `Path.cwd()` 找 `.vntrader`；shell 里的 `HTTPS_PROXY=127.0.0.1:60812` 会 502，须先 `unset` 再走配置里的 `127.0.0.1:10808`）。日志 `.vntrader/log/vt_20261129.log`：
+
+```
+01:22:39 REST/Trade/MarketData/PublicData 全部 connected
+01:22:41 Contract data received (total 958, TRADIFI: 249)   ← 与改动前一致
+01:22:45 Position data received
+01:22:46 User API connected, reconnect_count reset to 0
+```
+
+### 13.4 持仓「盈亏」列显示过长（跟进修复）
+
+现象：GUI 持仓表盈亏列出现 `0.00233132780000054`。根因两层：
+
+1. vnpy 持仓表用 `PnlCell` + `str()` **原样直出** `PositionData.pnl`（`vnpy/trader/ui/widget.py:570-593` 的 `PositionMonitor.headers`），没有任何格式化，所以浮点尾巴直接上屏。框架文件禁改，只能在网关侧控制数值。
+2. `float()` 转换 `unRealizedProfit` / `up` 字符串 + 方案A 的 `(mark - entry) * vol` 二元浮点减法，都会产生 17 位有效数字的噪声。
+
+修法：新增 `PNL_PRECISION = 8`（`:46-50`），在三处 `round(...)`——REST 直报 `unRealizedProfit`（`:928`）、WS 直报 `up`（`:1364`）、本地重算结果（`:509`）。8 位是币安自身 `unRealizedProfit` 的字符串精度，因此不会改变与交易所对账的数值，只是去掉二进制噪声。测试第 10、11 组断言：`str(pnl)` 为 `0.00233133`（长度 ≤ 12）。
+
+### 13.5 仍未做
+
+`stop_supported=True`（Phase 4，单独等确认）；`portfolio_gateway.py` 缺 `TRADIFI_PERPETUAL` 映射（P0-1）；杠杆档位字典（需签名 `/fapi/v1/leverageBracket`）；REST 与 WS 两路径 `AccountData.frozen` 口径不一致（`maintMargin` vs `wallet - cw`）。
+
+---
+
+## 14. 行情流量实测 与 depth 降频（2026-11-29 01:55）
+
+### 14.1 订阅拓扑：WS 是合并复用的，与合约数无关
+
+一个常见误解要先破掉：**本网关不是「每合约 2 条 WS」**。`BinanceLinearGateway` 只有 4 个 `WebsocketClient` 实例（`:157-161`），启动时各连一次，订阅新合约只是往既有连接上追加 stream：
+
+| 客户端 | 端点 | 说明 |
+|---|---|---|
+| `MarketDataApi` | `wss://fstream.binance.com/market/stream` | combined 流：ticker / kline_1m / markPrice |
+| `PublicDataApi` | `wss://fstream.binance.com/stream` | combined 流：depth |
+| `UserApi` | `/private/ws/` | 账户私有流，按账户 1 条 |
+| `TradeApi` | `ws-fapi.binance.com/ws-fapi/v1` | 交易下单通道 |
+
+`subscribe()` 把 stream 名塞进 `new_channels`，由 timer 打包成**一条** `SUBSCRIBE` 消息发在既有连接上；断线重连时 `on_connected` 把已有 channel 整体重发，仍是同一连接。回包形如 `{"stream": ..., "data": ...}` 就是 combined stream 的封装格式。两条行情连接分开只是因为**端点不同**，不是按合约拆连接。
+
+币安 U-M 文档的真实上限：**单条连接最多 1024 个 streams**；WS 服务器每秒最多接受 10 条消息（含 SUBSCRIBE / ping / pong），超了断连、反复超会封 IP；连接有效期 24 小时（网关 `BackoffDispatcher` 已处理重连）。按本网关每合约 4 个 stream 算：`MarketDataApi` 每合约占 3 个 → 单连接约容 **341 个合约**；`PublicDataApi` 每合约占 1 个 → 容 **1024 个**。订阅几十个美股远碰不到边。
+
+### 14.2 单品种流量实测（`tests/_ws_traffic_probe.py`，60s 窗口，REAL + 同代理）
+
+| stream | 服务端节奏 | TSLAUSDT | BTCUSDT |
+|---|---|---|---|
+| `@depth10` | 默认 250ms | 1.40 帧/s · 625 B/帧 · 52.6 KB/60s | 3.88 帧/s（打满上限）· 617 B/帧 · 143.8 KB/60s |
+| `@kline_1m` | 每笔成交实时推 | 0.32 帧/s · 6.4 KB | 1.72 帧/s · 35.3 KB |
+| `@ticker` | 1000ms 节流 | 0.30 帧/s · 6.1 KB | 0.48 帧/s · 9.7 KB |
+| `@markPrice` | 固定 3s | 0.33 帧/s · 4.3 KB | 0.33 帧/s · 4.4 KB |
+
+单合约全开：**TSLA ≈ 1.16 KB/s ≈ 4 MB/h ≈ 95 MB/天**；**BTC ≈ 3.2 KB/s ≈ 11 MB/h ≈ 265 MB/天**。量级可忽略（订阅 50 个合约也就 50–150 KB/s）。真正的成本是字节与帧率，不是连接数。
+
+附带浪费点：`@kline_1m` 每笔成交都推未完成 K 线，而 `MarketDataApi.on_packet` 对 `x == False` 直接 `return`，实测 60s 里 TSLA 19 帧只有 1 帧被用（**38% 的 market 通道流量被丢弃**）；不需要分钟线时把 `"Kline Stream": "False"` 即可省掉（BTC 侧省约 18% 总流量）。
+
+### 14.3 depth 降频实测（`tests/_ws_depth_probe.py`，同一连接同一 60s 窗口对照）
+
+| 档位 | TSLA | BTC | 说明 |
+|---|---|---|---|
+| `depth10`（原状，默认 250ms） | 1.68 帧/s · 1053 B/s | 3.90 帧/s · 2409 B/s | 基线 |
+| `depth5` | 1.45 · 593 B/s（−44%） | 3.88 · 1579 B/s（−34%） | **只减帧大小**（617→406 B），帧率不变 |
+| `depth10@500ms` | 1.12 · 705 B/s（−33%） | 1.95 · 1216 B/s（−50%） | **只减帧率** |
+| `depth5@500ms` | 1.05 · 436 B/s（**−59%**） | 1.95 · 805 B/s（**−67%**） | 两者叠加 |
+
+**坑（实测）**：partial depth 只接受 `100ms` 与 `500ms` 两个后缀。写 `@250ms` 或 `@1000ms` 时币安**订阅不报错但一帧都不推**——想要默认 250ms 只能不写后缀。`@100ms` 反向对照：BTC 8.63 帧/s、5381 B/s（+128%）。跨轮次的绝对值随成交活跃度浮动，只比同轮内相对值。
+
+### 14.4 已实施：`DEPTH_LEVELS` / `DEPTH_CHANNEL`（`linear_gateway.py:134-154`）
+
+改为 `depth5@500ms`，四处一起动（漏一处就会静默失效）：
+
+| 落点 | 内容 |
+|---|---|
+| `DEPTH_LEVELS = 5` / `DEPTH_CHANNEL = f"depth{...}@500ms"`（`:153-154`） | 单一真源，注释含实测数据与「只认 100/500ms」的坑 |
+| `PublicDataApi.on_connected`（`:1697`） | 重连后补订阅用 `f"{name}@{DEPTH_CHANNEL}"` |
+| `PublicDataApi.subscribe`（`:1715`） | 新合约订阅同上 |
+| `PublicDataApi.on_packet`（`:1740`、`:1748`、`:1749`/`:1755`） | **`stream.split("@")` 必须改成 `split("@", 1)`**——channel 自带第二个 `@` 时，原写法会抛 `too many values to unpack`，被 vnpy_websocket 吞成 `on_error`，盘口全部静默丢失；匹配条件与循环上界改用常量 |
+
+**为什么减到 5 档没有代价**（此前一条回答里我说过「6..10 档会留 0」，那是错的）：vnpy `TickData` 只声明 `bid_price_1..5` / `ask_price_1..5`（`vnpy/trader/object.py:56-77`），**根本没有 6..10 档字段**。原代码 `min(10, len)` 靠 `__setattr__` 动态造出 `bid_price_6..10`，而全 vnpy 框架与 GUI（`TickMonitor` 只显示买1/卖1）没有任何地方读它们。`DEPTH_LEVELS` 高于 5 只会写出没人能看见的属性。
+
+另外 `PublicDataApi` **只填盘口、不推 tick**（`:1761-1762` 注释），tick 推送由 `MarketDataApi` 的 ticker（1000ms 节流）驱动——所以 depth 每秒最多约 1 次更新会被消费，250ms 的 4 倍推送本来就是过剩的，降到 500ms 对现有行为近乎无损。
+
+### 14.5 验证
+
+- 离线：`tests/_test_pretrade.py` 扩到 **55/55 通过**，新增 depth 组断言：常量取值、`subscribe` 产出 `tslausdt@depth5@500ms`、喂 10 档 payload 后 `bid_price_1..5` / `ask_price_1..5` / `bid_volume_5` 全填、`hasattr(tick, "bid_price_6")` 为假、旧 `depth10` channel 不再写入。
+- 真实端到端（`tests/_verify_depth5.py`，网关对象直连 REAL、无 API Key、不下单）：订阅 `TSLAUSDT_SWAP_BINANCE` 后 25s，5 档买卖全有真实值（买 398.31/398.30/…/398.27，卖 398.32/…/398.36），`tick.last_price` 由 ticker 驱动正常，**无 PublicData/MarketData 异常**——证明第二个 `@` 未引发解包错误。结论 PASS。
+- GUI 重启（后台任务 `SgzCo0`）：`01:50:34` 四路连接全通、`958 / TRADIFI 249` 不变、`ETHUSDT`（带 `.GLOBAL` 的那条被网关正确拒绝）与 `TSLAUSDT` 订阅成功，全天日志 exception/error 计数 **0**。
+- 其它网关（`inverse_gateway.py:1190/1236/1294`、`spot_gateway.py`）各自仍用 `depth10`，本轮未动。
+
+（GUI 里订阅时输入框要填 vnpy symbol `TSLAUSDT_SWAP_BINANCE`，带 `.GLOBAL` 会走 `Failed to subscribe data, symbol not found`。）
+
+---

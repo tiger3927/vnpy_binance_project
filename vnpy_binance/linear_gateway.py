@@ -3,6 +3,7 @@ import hmac
 import time
 import urllib.parse
 from copy import copy
+from dataclasses import replace
 from typing import Any
 from collections.abc import Callable
 from time import sleep
@@ -41,6 +42,12 @@ from vnpy_websocket import WebsocketClient
 
 # Timezone constant
 UTC_TZ = ZoneInfo("UTC")
+
+# Decimal places kept for unrealized PnL. Binance reports unrealizedProfit at
+# up to 8 decimals, so rounding to that precision preserves the exchange-side
+# value while stripping the binary-float tail vnpy's position table renders
+# verbatim (0.00233132780000054 instead of 0.00233133).
+PNL_PRECISION: int = 8
 
 # Real server hosts
 REAL_REST_HOST: str = "https://fapi.binance.com"
@@ -124,6 +131,28 @@ TIMEDELTA_MAP: dict[Interval, timedelta] = {
 # Set weboscket timeout to 24 hour
 WEBSOCKET_TIMEOUT = 24 * 60 * 60
 
+# Book depth stream for PublicDataApi.
+#
+# Measured on REAL (60s window, same connection, side by side):
+#   depth10 (default 250ms)  TSLA 1.68 帧/s 1053 B/s | BTC 3.90 帧/s 2409 B/s
+#   depth5                   TSLA 1.45 帧/s  593 B/s | BTC 3.88 帧/s 1579 B/s
+#   depth10@500ms            TSLA 1.12 帧/s  705 B/s | BTC 1.95 帧/s 1216 B/s
+#   depth5@500ms             TSLA 1.05 帧/s  436 B/s | BTC 1.95 帧/s  805 B/s
+# @500ms halves the frame rate while depth5 only shrinks each frame (617 ->
+# 406 B), so combining them cuts depth traffic by ~60-67%. Binance accepts
+# only the 100ms and 500ms suffixes here - writing @250ms or @1000ms returns
+# no error but also sends no data, so the bare name (default 250ms) is the
+# only way to get that speed.
+#
+# DEPTH_LEVELS = 5 costs nothing: vnpy TickData only declares bid_price_1..5 /
+# ask_price_1..5 (vnpy/trader/object.py:56-77), so levels 6-10 had nowhere to
+# go - the previous min(10, ...) loop invented bid_price_6..10 through
+# __setattr__ and no consumer in vnpy or the GUI (TickMonitor shows the best
+# bid/ask only) ever read them. Keep DEPTH_LEVELS at 5; raising it above 5
+# would silently write attributes nothing can see.
+DEPTH_LEVELS: int = 5
+DEPTH_CHANNEL: str = f"depth{DEPTH_LEVELS}@500ms"
+
 
 class BinanceLinearGateway(BaseGateway):
     """
@@ -173,6 +202,18 @@ class BinanceLinearGateway(BaseGateway):
         self.symbol_market_max_volume: dict[str, float] = {}
         self.symbol_min_notional: dict[str, float] = {}
         self.symbol_underlying_type: dict[str, str] = {}
+
+        # Last position snapshots as reported by Binance, keyed by
+        # (exchange symbol name, vnpy direction) - e.g. ("TSLAUSDT", NET) -
+        # because dual-side (hedge) mode reports LONG and SHORT separately for
+        # one contract and they must not overwrite each other. Binance pushes
+        # position events - and therefore unrealized PnL - only on realized
+        # events (fill, funding, margin change), never when markPrice drifts,
+        # so the gateway derives the PnL drift locally from these snapshots.
+        # See refresh_position_pnl.
+        self.position_cache: dict[tuple[str, Direction], PositionData] = {}
+        # Mark price already used for a recompute, used to skip no-op pushes.
+        self.position_mark_map: dict[tuple[str, Direction], float] = {}
 
     def connect(self, setting: dict) -> None:
         """
@@ -408,6 +449,89 @@ class BinanceLinearGateway(BaseGateway):
             underlyingType string if known, None otherwise
         """
         return self.symbol_underlying_type.get(symbol, None)
+
+    def update_position_cache(self, name: str, position: PositionData) -> None:
+        """
+        Remember the latest exchange-reported position snapshot.
+
+        Called by every path that receives PositionData from Binance (REST
+        positionRisk and the user stream ACCOUNT_UPDATE) so that markPrice
+        updates have an entry price / volume / direction to work from.
+        Keyed by direction as well, because dual-side (hedge) mode reports
+        LONG and SHORT separately for one contract and they must not
+        overwrite each other. A flat position drops the entry.
+
+        Parameters:
+            name: Exchange symbol name (e.g. "TSLAUSDT")
+            position: Position data as reported by Binance
+        """
+        key: tuple[str, Direction] = (name, position.direction)
+        if position.volume:
+            self.position_cache[key] = copy(position)
+            # Force a recompute on the next mark price even if it equals the
+            # last one used: the position itself has just changed.
+            self.position_mark_map.pop(key, None)
+        else:
+            self.position_cache.pop(key, None)
+            self.position_mark_map.pop(key, None)
+
+    def clear_position_cache(self) -> None:
+        """
+        Drop every cached position.
+
+        Called before a REST positionRisk snapshot is applied: that response
+        is a full account view, so an entry it does not contain (a closed
+        position, or one that disappeared when the account switched to
+        one-way mode) must not keep being re-pushed from a stale snapshot.
+        """
+        self.position_cache.clear()
+        self.position_mark_map.clear()
+
+    def refresh_position_pnl(self, name: str, mark_price: float) -> None:
+        """
+        Recompute unrealized PnL from the current mark price and re-push.
+
+        Binance emits position events only on realized events (fill, funding
+        settlement, margin change) - never when markPrice drifts - so the pnl
+        field of PositionData would otherwise stay frozen at the value the
+        last position event carried. Deriving (mark price - entry price) *
+        position volume reproduces the exchange-side unrealizedProfit formula
+        and keeps pnl live. Pure in-memory arithmetic, so calling it from a
+        websocket callback is non-blocking.
+
+        The re-pushed object is a new dataclass instance, never the cached
+        one, per the BaseGateway rule that objects handed to on_position must
+        not be mutated afterwards.
+
+        Parameters:
+            name: Exchange symbol name (e.g. "TSLAUSDT")
+            mark_price: Mark price from the markPrice stream
+        """
+        if not mark_price:
+            return
+
+        for key, cached in list(self.position_cache.items()):
+            if key[0] != name:
+                continue
+
+            # Skip identical marks so a stream that repeats a value cannot
+            # generate redundant pushes.
+            if self.position_mark_map.get(key, None) == mark_price:
+                continue
+
+            # Normalize the sign to vnpy direction semantics: NET keeps the
+            # Binance positionAmt sign, LONG/SHORT derive it from direction
+            # so hedge-mode reporting conventions cannot flip the PnL sign.
+            volume: float = cached.volume
+            if cached.direction == Direction.LONG:
+                volume = abs(volume)
+            elif cached.direction == Direction.SHORT:
+                volume = -abs(volume)
+
+            pnl: float = round((mark_price - cached.price) * volume, PNL_PRECISION)
+
+            self.position_mark_map[key] = mark_price
+            self.on_position(replace(cached, pnl=pnl))
 
 
 class RestApi(RestClient):
@@ -806,6 +930,11 @@ class RestApi(RestClient):
             data: Response data from the server
             request: Original request object
         """
+        # positionRisk is a full account view: reset the cache first so that a
+        # position this response does not report (closed, or gone after an
+        # account-mode switch) cannot keep being re-pushed from a stale entry.
+        self.gateway.clear_position_cache()
+
         for d in data:
             name: str = d["symbol"]
             contract: ContractData | None = self.gateway.get_contract_by_name(name)
@@ -818,11 +947,12 @@ class RestApi(RestClient):
                 direction=Direction.NET,
                 volume=float(d["positionAmt"]),
                 price=float(d["entryPrice"]),
-                pnl=float(d["unRealizedProfit"]),
+                pnl=round(float(d["unRealizedProfit"]), PNL_PRECISION),
                 gateway_name=self.gateway_name,
             )
 
             self.gateway.on_position(position)
+            self.gateway.update_position_cache(name, position)
 
             # Update leverage info from position data
             leverage: int = int(d.get("leverage", 0))
@@ -1253,10 +1383,11 @@ class UserApi(WebsocketClient):
                 direction=direction,
                 volume=volume,
                 price=float(pos_data["ep"]),
-                pnl=float(pos_data["up"]),
+                pnl=round(float(pos_data["up"]), PNL_PRECISION),
                 gateway_name=self.gateway_name,
             )
             self.gateway.on_position(position)
+            self.gateway.update_position_cache(name, position)
 
     def on_order(self, packet: dict) -> None:
         """
@@ -1483,6 +1614,11 @@ class MarketDataApi(WebsocketClient):
                 tick.extra = {}
             tick.extra["funding_rate"] = float(data["r"])
             tick.extra["funding_time"] = int(data["T"])
+
+            # Mark price is the price basis Binance itself uses for the
+            # unrealized PnL it reports, so reuse it to keep the pnl field of
+            # any open position on this contract live (see refresh_position_pnl).
+            self.gateway.refresh_position_pnl(contract.name, float(data["p"]))
         else:
             kline_data: dict = data["k"]
             bar_ready: bool = kline_data.get("x", False)
@@ -1523,7 +1659,7 @@ class MarketDataApi(WebsocketClient):
 class PublicDataApi(WebsocketClient):
     """
     公共数据 API - 连接 /stream (REAL_PUBLIC_HOST)
-    负责订阅：depth10
+    负责订阅：DEPTH_CHANNEL（默认 depth5@500ms）
     """
 
     def __init__(self, gateway: BinanceLinearGateway) -> None:
@@ -1558,7 +1694,7 @@ class PublicDataApi(WebsocketClient):
                 if not contract:
                     continue
                 name = contract.name.lower()
-                channels.append(f"{name}@depth10")
+                channels.append(f"{name}@{DEPTH_CHANNEL}")
 
             if channels:
                 packet: dict = {
@@ -1576,7 +1712,7 @@ class PublicDataApi(WebsocketClient):
         self.reqid += 1
 
         channels: list[str] = [
-            f"{contract.name.lower()}@depth10",
+            f"{contract.name.lower()}@{DEPTH_CHANNEL}",
         ]
         self.new_channels.extend(channels)
 
@@ -1598,7 +1734,10 @@ class PublicDataApi(WebsocketClient):
             return
 
         data: dict = packet["data"]
-        name, channel = stream.split("@")
+        # maxsplit is required: the channel part of a combined stream can hold
+        # its own @ (tslausdt@depth5@500ms), and a bare split("@") would raise
+        # "too many values to unpack" and silently drop every book update.
+        name, channel = stream.split("@", 1)
         contract: ContractData | None = self.gateway.get_contract_by_name(name.upper())
         if not contract:
             return
@@ -1606,15 +1745,15 @@ class PublicDataApi(WebsocketClient):
         if not tick:
             return
 
-        if channel == "depth10":
+        if channel == DEPTH_CHANNEL:
             bids: list = data["b"]
-            for n in range(min(10, len(bids))):
+            for n in range(min(DEPTH_LEVELS, len(bids))):
                 price, volume = bids[n]
                 tick.__setattr__("bid_price_" + str(n + 1), float(price))
                 tick.__setattr__("bid_volume_" + str(n + 1), float(volume))
 
             asks: list = data["a"]
-            for n in range(min(10, len(asks))):
+            for n in range(min(DEPTH_LEVELS, len(asks))):
                 price, volume = asks[n]
                 tick.__setattr__("ask_price_" + str(n + 1), float(price))
                 tick.__setattr__("ask_volume_" + str(n + 1), float(volume))
